@@ -1,0 +1,6 @@
+GhostFish.exe
+*.zip
+build/
+dist/
+*.spec
+__pycache__/
