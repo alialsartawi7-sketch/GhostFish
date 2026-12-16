@@ -363,15 +363,23 @@ def detect_error_toast(img):
 
 
 def locate_equipped(img):
-    """دوّر على الإطار الأبيض حوالين الخانة المختارة بأسفل الشاشة."""
+    """
+    دوّر على الإطار الأبيض حوالين الخانة المختارة بأسفل الشاشة.
+    يرجّع مراكز x للإطارات (نسبةً للصورة). بعد الصيدة اللعبة بتمسك الغرض اللي
+    انصاد (مثلاً خانة 8) فلازم نعرف وين الإطار، مش بس إنه في إطار.
+    """
     a = img[:, :, :3]
     white = a.min(-1) > 235
     cols = np.where(white.sum(0) >= 55)[0]
+    centers = []
     for c in cols:
         d = cols - c
-        if ((d >= 60) & (d <= 110)).any():
-            return True
-    return False
+        m = (d >= 60) & (d <= 110)
+        if m.any():
+            cx = (c + cols[m].max()) / 2.0
+            if not centers or abs(cx - centers[-1]) > 30:
+                centers.append(cx)
+    return centers
 
 
 # =============================================================================
@@ -518,7 +526,10 @@ class Engine(QtCore.QThread):
         key = str(key)
         if HAVE_PDI:
             try:
-                pydirectinput.press(key)
+                # مسكة قصيرة بدل ضغطة 0ms: اللعبة لما تكون ثقيلة ممكن ما تلحق تشوفها
+                pydirectinput.keyDown(key)
+                time.sleep(0.06)
+                pydirectinput.keyUp(key)
                 return
             except Exception:
                 pass
@@ -570,13 +581,17 @@ class Engine(QtCore.QThread):
         return np.asarray(sct.grab({"left": m["left"], "top": t, "width": m["width"], "height": h})), m["left"], t
 
     def is_equipped(self, sct):
+        """الصنارة بالإيد = الإطار الأبيض على خانة الصنارة نفسها، مش على أي خانة."""
+        r = self.slot_rect()
+        img, ox, _ = self.grab_screen(sct, 0.72, 1.0)
+        centers = [ox + c for c in locate_equipped(img)]
+        if centers:
+            want = r["left"] + r["width"] / 2.0
+            return any(abs(c - want) <= self.cfg["slot_step"] * 0.5 for c in centers)
         try:
-            if detect_equipped(np.asarray(sct.grab(self.slot_rect()))):
-                return True
+            return detect_equipped(np.asarray(sct.grab(r)))
         except Exception:
-            pass
-        img, _, _ = self.grab_screen(sct, 0.72, 1.0)
-        return locate_equipped(img)
+            return False
 
     def try_locate(self, sct):
         """دوّر على الصندوق الأحمر بكل الشاشة. إذا لقيناه بمكان جديد حدّث الإعدادات."""
