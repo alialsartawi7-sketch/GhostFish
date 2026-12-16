@@ -19,6 +19,7 @@ GhostFish v4 - صياد تلقائي لماب «تجمع العرب» على Rob
   سريعة (~15/ث) بتثبّت الصندوق فوقها. السرعة والتأخير بيتعلّمهم لحاله.
 
 إيقاف: زر إيقاف / F8 / الماوس للزاوية فوق-يسار.
+أزرار التشغيل والإيقاف (F7 / F8) بتتغيّر من تبويب «الأساسي» (لابتوبات الـ Fn).
 """
 
 import ctypes
@@ -77,7 +78,37 @@ DEFAULTS = {
     # التوقيت
     "bite_wait": 180.0, "end_confirm": 0.40, "post_catch": 2.5,
     "win_threshold": 0.85,
+    # أزرار التحكم (virtual-key codes) - F7 / F8 افتراضياً، وبتتغيّر من الواجهة
+    "start_vk": 0x76, "stop_vk": 0x77,
 }
+
+_VK_NAMES = {
+    0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter", 0x13: "Pause", 0x14: "Caps Lock",
+    0x20: "Space", 0x21: "Page Up", 0x22: "Page Down", 0x23: "End", 0x24: "Home",
+    0x25: "←", 0x26: "↑", 0x27: "→", 0x28: "↓", 0x2C: "Print Screen",
+    0x2D: "Insert", 0x2E: "Delete", 0x6A: "Num *", 0x6B: "Num +", 0x6D: "Num -",
+    0x6E: "Num .", 0x6F: "Num /", 0x90: "Num Lock", 0x91: "Scroll Lock",
+    0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/", 0xC0: "`",
+    0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'",
+}
+# أزرار ما بتنفع: الماوس، Esc (للإلغاء)، Shift/Ctrl/Alt/Win لحالهم
+_VK_SKIP = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x1B, 0x10, 0x11, 0x12,
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C, 0x5D}
+
+
+def key_name(vk):
+    vk = int(vk)
+    if 0x70 <= vk <= 0x87:
+        return f"F{vk - 0x6F}"
+    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+        return chr(vk)
+    if 0x60 <= vk <= 0x69:
+        return f"Num {vk - 0x60}"
+    return _VK_NAMES.get(vk, f"زر {vk}")
+
+
+def key_down(vk):
+    return HAVE_WIN32 and bool(win32api.GetAsyncKeyState(int(vk)) & 0x8000)
 
 SETTINGS_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "GhostFish")
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
@@ -505,7 +536,7 @@ class Engine(QtCore.QThread):
         if self._stop:
             return True
         if HAVE_WIN32:
-            if win32api.GetAsyncKeyState(0x77) & 0x8000:  # F8
+            if key_down(self.cfg["stop_vk"]):
                 self._stop = True
                 return True
             x, y = win32api.GetCursorPos()
@@ -755,7 +786,8 @@ class Engine(QtCore.QThread):
 
     def run(self):
         mode = "معاينة (بدون ضغط)" if self.dry else "تشغيل"
-        self.logmsg.emit(f"بلّشت - {mode}. للإيقاف: F8 أو الماوس للزاوية فوق-يسار.")
+        self.logmsg.emit(f"بلّشت - {mode}. للإيقاف: {key_name(self.cfg['stop_vk'])} "
+                         f"أو {key_name(self.cfg['start_vk'])} أو الماوس للزاوية فوق-يسار.")
         try:
             with mss.mss() as sct:
                 self.mon = sct.monitors[1]
@@ -968,11 +1000,16 @@ class MainWindow(QtWidgets.QWidget):
         self.resize(820, 720)
         self._log("أهلا. افتح Roblox على ماب «تجمع العرب» وخلّي الشاشة 1920x1080.")
 
-        # F7 تشغيل/إيقاف من أي مكان
+        # زر التشغيل/الإيقاف من أي مكان (حتى وRoblox قدّام)
         self._hk = QtCore.QTimer(self)
         self._hk.timeout.connect(self._poll_hotkey)
         self._hk.start(60)
         self._f7 = False
+        # التقاط زر جديد
+        self._cap_key = None
+        self._cap_timer = QtCore.QTimer(self)
+        self._cap_timer.timeout.connect(self._poll_capture)
+        self._update_key_labels()
 
     # ---------- بناء ----------
     def _build(self):
@@ -1098,6 +1135,20 @@ class MainWindow(QtWidgets.QWidget):
         ae = QtWidgets.QCheckBox("ارجع امسك الصنارة لحالك بعد كل صيدة")
         self.w["auto_equip"] = ae
         f.addRow("", ae)
+
+        self.btn_key = {}
+        for k, label in (("start_vk", "زر التشغيل"), ("stop_vk", "زر الإيقاف")):
+            b = QtWidgets.QPushButton()
+            b.setMinimumWidth(150)
+            b.clicked.connect(lambda _=False, k=k: self._begin_capture(k))
+            self.btn_key[k] = b
+            kb = QtWidgets.QHBoxLayout()
+            kb.addWidget(b)
+            kb.addStretch(1)
+            f.addRow(label, kb)
+        hint = QtWidgets.QLabel("كبسة على الزر وبعدين اكبس الزر اللي بدك إياه. Esc للإلغاء.")
+        hint.setObjectName("sub")
+        f.addRow("", hint)
         f.addRow("قوة الرمي (0.5 - 1)", self._spin("cast_target", 0.5, 1.0, 0.01, 2))
         f.addRow("أقصى انتظار للسمكة (ثانية)", self._spin("bite_wait", 20, 600, 10, 0))
         f.addRow("استراحة بعد الصيدة (ثانية)", self._spin("post_catch", 0.5, 15, 0.5, 1))
@@ -1167,6 +1218,7 @@ class MainWindow(QtWidgets.QWidget):
     def reset(self):
         self.cfg = dict(DEFAULTS)
         self._apply_cfg(self.cfg)
+        self._update_key_labels()
         self._log("رجعت للإعدادات الافتراضية (ما انحفظت لسا).")
 
     def pick_region(self):
@@ -1223,10 +1275,62 @@ class MainWindow(QtWidgets.QWidget):
         self.btn_preview.setEnabled(True)
         self.btn_stop.setEnabled(False)
 
-    def _poll_hotkey(self):
-        if not HAVE_WIN32:
+    # ---------- أزرار التحكم ----------
+    def _update_key_labels(self):
+        s, p = key_name(self.cfg["start_vk"]), key_name(self.cfg["stop_vk"])
+        self.btn_start.setText(f"تشغيل  {s}")
+        self.btn_stop.setText(f"إيقاف  {p}")
+        for k, b in self.btn_key.items():
+            if self._cap_key != k:
+                b.setText(key_name(self.cfg[k]))
+
+    def _begin_capture(self, k):
+        if not HAVE_WIN32 or (self.engine and self.engine.isRunning()):
+            self._log("وقّف الصيد أول وبعدين غيّر الزر.")
             return
-        down = bool(win32api.GetAsyncKeyState(0x76) & 0x8000)  # F7
+        self._cap_key = k
+        self._cap_wait_release = True
+        self.btn_key[k].setText("اكبس الزر هلأ...")
+        self._cap_timer.start(20)
+
+    def _end_capture(self):
+        self._cap_timer.stop()
+        self._cap_key = None
+        self._update_key_labels()
+
+    def _poll_capture(self):
+        codes = [vk for vk in range(0x08, 0xFF) if vk not in _VK_SKIP]
+        if self._cap_wait_release:
+            # استنى لحد ما كل الأزرار تنترك (عشان ما ناخد زر كان مكبوس من قبل)
+            if not any(key_down(vk) for vk in codes):
+                self._cap_wait_release = False
+            return
+        if key_down(0x1B):  # Esc
+            self._log("انلغى تغيير الزر.")
+            self._end_capture()
+            return
+        for vk in codes:
+            if key_down(vk):
+                k = self._cap_key
+                other = "stop_vk" if k == "start_vk" else "start_vk"
+                slot_vk = 0x30 + int(self._gather()["slot_key"])
+                if vk == self.cfg[other] or vk == slot_vk:
+                    why = "للزر التاني" if vk == self.cfg[other] else "لخانة الصنارة (البرنامج بيكبسه لحاله)"
+                    self._log(f"{key_name(vk)} مستعمل {why}. اختار زر غيره.")
+                    self._cap_wait_release = True
+                    return
+                self.cfg = self._gather()
+                self.cfg[k] = vk
+                save_settings(self.cfg)
+                self._f7 = True  # ما تشغّل من نفس الكبسة
+                self._log(f"صار {'التشغيل' if k == 'start_vk' else 'الإيقاف'} على زر {key_name(vk)} (انحفظ).")
+                self._end_capture()
+                return
+
+    def _poll_hotkey(self):
+        if not HAVE_WIN32 or self._cap_key:
+            return
+        down = key_down(self.cfg["start_vk"])
         if down and not self._f7:
             if self.engine and self.engine.isRunning():
                 self.stop()
