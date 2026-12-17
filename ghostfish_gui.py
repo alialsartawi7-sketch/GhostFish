@@ -259,6 +259,10 @@ def detect_equipped(img):
 # ---------- البحث بكل الشاشة (لما Roblox مش full screen أو النافذة تحركت) ----------
 BOX_TO_TRACK = 912.0 / 281.0   # عرض الشريط ÷ عرض الصندوق
 
+# نسبة ارتفاع الشاشة لـ 1080 (شاشة 1024x768 = 0.71). واجهة Roblox بتصغر مع الشاشة،
+# فكل الأحجام الثابتة بالبكسل بتنضرب فيها. بتتحدد لما يبلّش المحرك.
+SK = 1.0
+
 
 def locate_box(img, step=2):
     """
@@ -270,14 +274,14 @@ def locate_box(img, step=2):
     b, g, r = a[..., 0], a[..., 1], a[..., 2]
     red = (r >= 122) & (r <= 178) & (g < 38) & (b < 38)
     hits = []
-    for yi in np.where(red.sum(1) * step >= 150)[0]:
+    for yi in np.where(red.sum(1) * step >= 150 * SK)[0]:
         row = red[yi].copy()
         for gs, ge in _runs(~row):          # سدّ فراغات الأسهم < > جوا الصندوق
             if ge - gs <= 40 // step and gs > 0 and ge < len(row):
                 row[gs:ge] = True
         s, e = max(_runs(row), key=lambda t: t[1] - t[0])
         ln = (e - s) * step
-        if 200 <= ln <= 420 and red[yi, s:e].mean() > 0.6:
+        if 170 * SK <= ln <= 420 and red[yi, s:e].mean() > 0.6:
             hits.append((yi, s, e))
     if not hits:
         return None
@@ -292,7 +296,7 @@ def locate_box(img, step=2):
             cur = [h]
     best = max(best, cur, key=len)
     height = (best[-1][0] - best[0][0] + 1) * step
-    if height < 30 or height > 90:
+    if height < 26 * SK or height > 90:
         return None
     l = int(np.median([h[1] for h in best])) * step
     rr = int(np.median([h[2] for h in best])) * step
@@ -310,7 +314,7 @@ def locate_cast(img, step=2):
     a = img[::step, ::step, :3].astype(np.int16)
     b, g, r = a[..., 0], a[..., 1], a[..., 2]
     blue = (b > 210) & (r < 60) & (g > 140) & (g < 200)
-    rows = np.where(blue.sum(1) * step >= 60)[0]
+    rows = np.where(blue.sum(1) * step >= 60 * SK)[0]
     if len(rows) < 4:
         return None
     y0, y1 = rows.min(), rows.max()
@@ -370,11 +374,12 @@ def locate_equipped(img):
     """
     a = img[:, :, :3]
     white = a.min(-1) > 235
-    cols = np.where(white.sum(0) >= 55)[0]
+    # الإطار ممكن ينقص من تحت على الشاشات الصغيرة، فالحد نسبي لحجم الشاشة
+    cols = np.where(white.sum(0) >= max(20, int(42 * SK)))[0]
     centers = []
     for c in cols:
         d = cols - c
-        m = (d >= 60) & (d <= 110)
+        m = (d >= int(50 * SK)) & (d <= 115)
         if m.any():
             cx = (c + cols[m].max()) / 2.0
             if not centers or abs(cx - centers[-1]) > 30:
@@ -505,6 +510,7 @@ class Engine(QtCore.QThread):
         self.stats = {"caught": 0, "lost": 0, "casts": 0}
         self._last_prev = 0.0
         self.mon = None  # الشاشة الرئيسية كاملة
+        self.rod_x = None  # مكان خانة الصنارة على الشاشة (بنتعلّمه أول مرة)
 
     # ---------- إدخال ----------
     def _mouse(self, down):
@@ -580,14 +586,38 @@ class Engine(QtCore.QThread):
         h = int(m["height"] * (bottom_frac - top_frac))
         return np.asarray(sct.grab({"left": m["left"], "top": t, "width": m["width"], "height": h})), m["left"], t
 
+    def frame_centers(self, sct):
+        img, ox, _ = self.grab_screen(sct, 0.72, 1.0)
+        return [ox + c for c in locate_equipped(img)]
+
+    def learn_rod(self, sct):
+        """
+        اعرف وين خانة الصنارة على هالشاشة: اكبس زرها وشوف وين صار الإطار الأبيض.
+        إذا الإطار اختفى يعني كانت بالإيد وانشالت، فاكبس كمان مرة.
+        هيك بيشتغل على أي حجم شاشة وأي عدد خانات.
+        """
+        key = self.cfg["slot_key"]
+        for _ in range(2):
+            self.press_key(key)
+            if not self.sleep(0.5):
+                return False
+            cs = self.frame_centers(sct)
+            if len(cs) == 1:
+                self.rod_x = cs[0]
+                self.logmsg.emit(f"عرفت مكان خانة الصنارة ({key}) على الشاشة: x {int(cs[0])}")
+                return True
+        return False
+
     def is_equipped(self, sct):
         """الصنارة بالإيد = الإطار الأبيض على خانة الصنارة نفسها، مش على أي خانة."""
         r = self.slot_rect()
-        img, ox, _ = self.grab_screen(sct, 0.72, 1.0)
-        centers = [ox + c for c in locate_equipped(img)]
+        centers = self.frame_centers(sct)
         if centers:
-            want = r["left"] + r["width"] / 2.0
-            return any(abs(c - want) <= self.cfg["slot_step"] * 0.5 for c in centers)
+            if self.rod_x is not None:
+                want, tol = self.rod_x, 30 * SK
+            else:
+                want, tol = r["left"] + r["width"] / 2.0, self.cfg["slot_step"] * 0.5
+            return any(abs(c - want) <= tol for c in centers)
         try:
             return detect_equipped(np.asarray(sct.grab(r)))
         except Exception:
@@ -621,6 +651,8 @@ class Engine(QtCore.QThread):
     # ---------- المراحل ----------
     def ensure_rod(self, sct):
         if not self.cfg["auto_equip"]:
+            return True
+        if self.rod_x is None and self.learn_rod(sct):
             return True
         for _ in range(3):
             if self.is_equipped(sct):
@@ -806,6 +838,10 @@ class Engine(QtCore.QThread):
         try:
             with mss.mss() as sct:
                 self.mon = sct.monitors[1]
+                global SK
+                SK = min(1.6, max(0.5, self.mon["height"] / 1080.0))
+                if abs(SK - 1.0) > 0.05:
+                    self.logmsg.emit(f"الشاشة {self.mon['width']}x{self.mon['height']}: القياسات x{SK:.2f}")
                 if self.dry:
                     self.preview_loop(sct)
                 else:
